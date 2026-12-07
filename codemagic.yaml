@@ -1,0 +1,71 @@
+# Codemagic: builds WinPad without a Mac.
+# Output: WinPad.ipa (unsigned — sign/install with Sideloadly, AltStore or SideStore)
+#         WinPad.tipa (with the JIT entitlement — install with TrollStore)
+#
+# One-time setup in Codemagic (Team settings → Global variables, or App settings → Environment variables):
+#   group "github", variable GITHUB_TOKEN = GitHub token (classic, no scopes) — needed only
+#   to download the prebuilt QEMU from UTM. Without it QEMU is compiled from source,
+#   which may not fit into the 120-minute build limit.
+
+workflows:
+  winpad-ios:
+    name: WinPad (unsigned IPA + TrollStore TIPA)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: latest
+      groups:
+        - github
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+      cancel_previous_builds: true
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/sysroot-iOS-arm64
+    scripts:
+      - name: Install tools
+        script: |
+          brew install xcodegen ldid
+      - name: Get QEMU for iOS
+        script: |
+          if ./scripts/fetch_sysroot.sh; then
+            echo "Prebuilt sysroot downloaded"
+          else
+            echo "Prebuilt sysroot unavailable — building QEMU from source (slow)"
+            brew install bison pkg-config gettext glib libgpg-error nasm meson
+            pip3 install six pyparsing
+            ./scripts/get_qemu.sh
+          fi
+      - name: Generate Xcode project
+        script: |
+          xcodegen generate
+      - name: Build (unsigned archive)
+        script: |
+          xcodebuild -project WinPad.xcodeproj -scheme WinPad -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -archivePath build/WinPad.xcarchive archive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            | xcpretty || exit ${PIPESTATUS[0]}
+      - name: Package IPA and TIPA
+        script: |
+          set -e
+          APP=build/WinPad.xcarchive/Products/Applications/WinPad.app
+          # Unsigned IPA (Sideloadly / AltStore / SideStore re-sign it)
+          rm -rf build/ipa && mkdir -p build/ipa/Payload
+          cp -a "$APP" build/ipa/Payload/
+          (cd build/ipa && zip -qry ../WinPad.ipa Payload)
+          # TrollStore: fake-sign with the dynamic-codesigning (JIT) entitlement
+          rm -rf build/tipa && mkdir -p build/tipa/Payload
+          cp -a "$APP" build/tipa/Payload/
+          for fw in build/tipa/Payload/WinPad.app/Frameworks/*.framework; do ldid -S "$fw"; done
+          ldid -SWinPad/TrollStore.entitlements build/tipa/Payload/WinPad.app/WinPad
+          (cd build/tipa && zip -qry ../WinPad.tipa Payload)
+          ls -lh build/WinPad.ipa build/WinPad.tipa
+    artifacts:
+      - build/WinPad.ipa
+      - build/WinPad.tipa
+      - /tmp/xcodebuild_logs/*.log
