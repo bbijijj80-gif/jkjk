@@ -1,11 +1,10 @@
-# Codemagic: builds WinPad without a Mac.
-# Output: WinPad.ipa (unsigned — sign/install with Sideloadly, AltStore or SideStore)
-#         WinPad.tipa (with the JIT entitlement — install with TrollStore)
+# Codemagic: builds WinPad without a Mac. Put this file in the REPOSITORY ROOT.
+# The project (folder with project.yml) is found automatically, whatever the folder is called.
+# Output: WinPad.ipa (unsigned: Sideloadly / AltStore / SideStore), WinPad.tipa (TrollStore, JIT)
 #
-# One-time setup in Codemagic (Team settings → Global variables, or App settings → Environment variables):
-#   group "github", variable GITHUB_TOKEN = GitHub token (classic, no scopes) — needed only
-#   to download the prebuilt QEMU from UTM. Without it QEMU is compiled from source,
-#   which may not fit into the 120-minute build limit.
+# Setup in Codemagic → app → Environment variables:
+#   GITHUB_TOKEN (group "github", Secret) — GitHub token, classic, no scopes; used to download prebuilt QEMU from UTM
+#   optional BUILD_QEMU_FROM_SOURCE=true — compile QEMU yourself (1-2 h, may exceed the 120 min limit)
 
 workflows:
   winpad-ios:
@@ -16,56 +15,84 @@ workflows:
       xcode: latest
       groups:
         - github
-    triggering:
-      events:
-        - push
-      branch_patterns:
-        - pattern: main
-          include: true
-      cancel_previous_builds: true
     cache:
       cache_paths:
-        - $CM_BUILD_DIR/sysroot-iOS-arm64
+        - $CM_BUILD_DIR/.sysroot-cache
     scripts:
+      - name: Locate project
+        script: |
+          cd "$CM_BUILD_DIR"
+          echo "=== Файлы в репозитории ==="
+          find . -maxdepth 3 -not -path './.git*' | sort | head -100
+          PYML="$(find . -maxdepth 3 -name project.yml -not -path './.git/*' | head -1)"
+          if [ -z "$PYML" ]; then
+            echo "ОШИБКА: project.yml не найден. Загрузите проект целиком (папки WinPad и scripts, файл project.yml)."
+            exit 1
+          fi
+          PROJ="$CM_BUILD_DIR/$(dirname "$PYML")"
+          PROJ="$(cd "$PROJ" && pwd)"
+          echo "Проект: $PROJ"
+          MISSING=0
+          for f in project.yml scripts/fetch_sysroot.sh scripts/embed_qemu.sh WinPad/Info.plist WinPad/WinPad-Bridging-Header.h WinPad/QEMU/winpad_qemu.c WinPad/TrollStore.entitlements; do
+            if [ ! -f "$PROJ/$f" ]; then echo "НЕ ХВАТАЕТ: $f"; MISSING=1; fi
+          done
+          if [ "$MISSING" = "1" ]; then
+            echo "ОШИБКА: не все файлы проекта загружены в репозиторий (см. список выше)."
+            exit 1
+          fi
+          echo "PROJ=$PROJ" >> "$CM_ENV"
       - name: Install tools
         script: |
           brew install xcodegen ldid
       - name: Get QEMU for iOS
         script: |
-          if ./scripts/fetch_sysroot.sh; then
-            echo "Prebuilt sysroot downloaded"
-          else
-            echo "Prebuilt sysroot unavailable — building QEMU from source (slow)"
-            brew install bison pkg-config gettext glib libgpg-error nasm meson
-            pip3 install six pyparsing
-            ./scripts/get_qemu.sh
+          set -e
+          cd "$PROJ"
+          CACHE="$CM_BUILD_DIR/.sysroot-cache/sysroot-iOS-arm64"
+          if [ -d "$CACHE/Frameworks" ] && [ ! -d sysroot-iOS-arm64 ]; then
+            echo "QEMU из кэша"; cp -a "$CACHE" sysroot-iOS-arm64
           fi
+          if [ ! -d sysroot-iOS-arm64/Frameworks ]; then
+            if [ "${BUILD_QEMU_FROM_SOURCE:-false}" = "true" ]; then
+              echo "Сборка QEMU из исходников (1-2 часа)"
+              brew install bison pkg-config gettext glib libgpg-error nasm meson || true
+              pip3 install --break-system-packages six pyparsing || pip3 install six pyparsing
+              bash scripts/get_qemu.sh
+            else
+              bash scripts/fetch_sysroot.sh
+            fi
+          fi
+          mkdir -p "$CM_BUILD_DIR/.sysroot-cache"
+          rm -rf "$CACHE" && cp -a sysroot-iOS-arm64 "$CACHE"
+          ls sysroot-iOS-arm64/Frameworks | head -50
       - name: Generate Xcode project
         script: |
+          cd "$PROJ"
           xcodegen generate
       - name: Build (unsigned archive)
         script: |
+          cd "$PROJ"
+          set -o pipefail
           xcodebuild -project WinPad.xcodeproj -scheme WinPad -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' \
             -archivePath build/WinPad.xcarchive archive \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            | xcpretty || exit ${PIPESTATUS[0]}
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" | xcpretty
       - name: Package IPA and TIPA
         script: |
           set -e
+          cd "$PROJ"
           APP=build/WinPad.xcarchive/Products/Applications/WinPad.app
-          # Unsigned IPA (Sideloadly / AltStore / SideStore re-sign it)
-          rm -rf build/ipa && mkdir -p build/ipa/Payload
+          rm -rf build/ipa build/tipa && mkdir -p build/ipa/Payload build/tipa/Payload
           cp -a "$APP" build/ipa/Payload/
           (cd build/ipa && zip -qry ../WinPad.ipa Payload)
-          # TrollStore: fake-sign with the dynamic-codesigning (JIT) entitlement
-          rm -rf build/tipa && mkdir -p build/tipa/Payload
           cp -a "$APP" build/tipa/Payload/
           for fw in build/tipa/Payload/WinPad.app/Frameworks/*.framework; do ldid -S "$fw"; done
           ldid -SWinPad/TrollStore.entitlements build/tipa/Payload/WinPad.app/WinPad
           (cd build/tipa && zip -qry ../WinPad.tipa Payload)
-          ls -lh build/WinPad.ipa build/WinPad.tipa
+          mkdir -p "$CM_BUILD_DIR/output"
+          cp build/WinPad.ipa build/WinPad.tipa "$CM_BUILD_DIR/output/"
+          ls -lh "$CM_BUILD_DIR/output"
     artifacts:
-      - build/WinPad.ipa
-      - build/WinPad.tipa
+      - output/WinPad.ipa
+      - output/WinPad.tipa
       - /tmp/xcodebuild_logs/*.log
